@@ -245,6 +245,14 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def rename_department(self, department_id: int, new_name: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE departments SET name = ? WHERE id = ?",
+                (new_name.strip(), department_id),
+            )
+            return cur.rowcount > 0
+
     # ── Stages (المراحل الدراسية) ───────────────────────────────────────────
 
     def get_stages(self, department_id: int | None = None) -> list[dict[str, Any]]:
