@@ -32,13 +32,14 @@ logger = logging.getLogger(__name__)
 # Conversation states
 (
     WAIT_DEPT_NAME,
+    WAIT_RENAME_DEPT_NAME,
     WAIT_STAGE_NAME,
     WAIT_COURSE_NAME,
     WAIT_SUBJECT_NAME,
     WAIT_PDF_FILE,
     WAIT_PDF_TITLE,
     WAIT_BROADCAST_MSG,
-) = range(7)
+) = range(8)
 
 
 def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -195,6 +196,38 @@ async def admin_callback_router(
             reply_markup=admin_cancel_keyboard(),
         )
         return WAIT_DEPT_NAME
+
+    if data == "admin:rename_dept":
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "📭 لا توجد أقسام لتعديل اسمها.",
+                reply_markup=admin_panel_keyboard(),
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "✏️ اختر القسم الذي تريد تعديل اسمه:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_ren_dept", back_callback="admin:panel", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_ren_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        dept = db.get_department(department_id)
+        if not dept:
+            await query.edit_message_text(
+                "⚠️ هذا القسم غير موجود أو تم حذفه.",
+                reply_markup=admin_panel_keyboard(),
+            )
+            return ConversationHandler.END
+        context.user_data["rename_dept_id"] = department_id
+        await query.edit_message_text(
+            f"✏️ أرسل الآن الاسم الجديد للقسم «{dept['name']}»:",
+            reply_markup=admin_cancel_keyboard(),
+        )
+        return WAIT_RENAME_DEPT_NAME
 
     if data == "admin:add_stage":
         departments = db.get_departments()
@@ -713,6 +746,37 @@ async def receive_dept_name(
     return ConversationHandler.END
 
 
+async def receive_rename_dept_name(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    if not update.message or not update.message.text:
+        return WAIT_RENAME_DEPT_NAME
+    db: Database = context.bot_data["db"]
+    department_id = context.user_data.get("rename_dept_id")
+    if not department_id:
+        return await admin_cancel(update, context)
+    new_name = update.message.text.strip()
+    try:
+        updated = db.rename_department(department_id, new_name)
+        if updated:
+            await update.message.reply_text(
+                f"✅ تم تغيير اسم القسم إلى «{new_name}» بنجاح.",
+                reply_markup=admin_panel_keyboard(),
+            )
+        else:
+            await update.message.reply_text(
+                "⚠️ لم يتم العثور على القسم.",
+                reply_markup=admin_panel_keyboard(),
+            )
+    except sqlite3.IntegrityError:
+        await update.message.reply_text(
+            f"⚠️ يوجد قسم آخر باسم «{new_name}» مسبقاً.",
+            reply_markup=admin_panel_keyboard(),
+        )
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
 async def receive_stage_name(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
@@ -913,6 +977,9 @@ def build_admin_conversation_handler() -> ConversationHandler:
         states={
             WAIT_DEPT_NAME: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_dept_name)
+            ],
+            WAIT_RENAME_DEPT_NAME: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_rename_dept_name)
             ],
             WAIT_STAGE_NAME: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_stage_name)

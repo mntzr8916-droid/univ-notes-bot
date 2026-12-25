@@ -159,6 +159,9 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("➕ إضافة قسم / مادة", callback_data="admin:add_menu"),
                 InlineKeyboardButton("🗑 حذف قسم / ملزمة", callback_data="admin:del_menu"),
             ],
+            [
+                InlineKeyboardButton("✏️ تعديل اسم قسم", callback_data="admin:rename_dept"),
+            ],
             [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="nav:home")],
         ]
     )
