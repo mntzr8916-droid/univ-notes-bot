@@ -12,7 +12,7 @@ def _chunk_buttons(
 
 def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("📚 تصفح المراحل الدراسية", callback_data="nav:stages")],
+        [InlineKeyboardButton("📚 تصفح الأقسام الدراسية", callback_data="nav:departments")],
         [InlineKeyboardButton("🔍 البحث السريع", callback_data="nav:search_help")],
     ]
     if is_admin:
@@ -22,27 +22,46 @@ def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def stages_keyboard(stages: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+def departments_keyboard(departments: list[dict[str, Any]]) -> InlineKeyboardMarkup:
     buttons = [
-        InlineKeyboardButton(f"🎓 {s['name']}", callback_data=f"stage:{s['id']}")
-        for s in stages
+        InlineKeyboardButton(f"🏥 {d['name']}", callback_data=f"dept:{d['id']}")
+        for d in departments
     ]
     rows = _chunk_buttons(buttons, cols=2)
     rows.append([InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="nav:home")])
     return InlineKeyboardMarkup(rows)
 
 
+def stages_keyboard(
+    stages: list[dict[str, Any]], department_id: int | None = None
+) -> InlineKeyboardMarkup:
+    buttons = [
+        InlineKeyboardButton(f"🎓 {s['name']}", callback_data=f"stage:{s['id']}")
+        for s in stages
+    ]
+    rows = _chunk_buttons(buttons, cols=2)
+    back_cb = "nav:departments" if department_id is not None else "nav:home"
+    rows.append(
+        [
+            InlineKeyboardButton("🔙 رجوع", callback_data=back_cb),
+            InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="nav:home"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
 def courses_keyboard(
-    courses: list[dict[str, Any]],
+    courses: list[dict[str, Any]], department_id: int | None = None
 ) -> InlineKeyboardMarkup:
     buttons = [
         InlineKeyboardButton(f"📖 {c['name']}", callback_data=f"course:{c['id']}")
         for c in courses
     ]
     rows = _chunk_buttons(buttons, cols=2)
+    back_cb = f"dept:{department_id}" if department_id is not None else "nav:departments"
     rows.append(
         [
-            InlineKeyboardButton("🔙 رجوع", callback_data="nav:stages"),
+            InlineKeyboardButton("🔙 رجوع", callback_data=back_cb),
             InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="nav:home"),
         ]
     )
@@ -130,9 +149,10 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("📊 الإحصائيات", callback_data="admin:stats"),
-                InlineKeyboardButton("📢 إشعار جماعي", callback_data="admin:broadcast"),
+                InlineKeyboardButton("👥 قائمة المستخدمين", callback_data="admin:users:0"),
             ],
             [
+                InlineKeyboardButton("📢 إشعار جماعي", callback_data="admin:broadcast"),
                 InlineKeyboardButton("📤 رفع ملزمة PDF", callback_data="admin:upload"),
             ],
             [
@@ -144,9 +164,27 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def admin_users_keyboard(page: int, total_pages: int) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    nav_buttons: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav_buttons.append(
+            InlineKeyboardButton("⬅️ السابق", callback_data=f"admin:users:{page - 1}")
+        )
+    if page + 1 < total_pages:
+        nav_buttons.append(
+            InlineKeyboardButton("التالي ➡️", callback_data=f"admin:users:{page + 1}")
+        )
+    if nav_buttons:
+        rows.append(nav_buttons)
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data="admin:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
 def admin_add_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton("➕ إضافة قسم", callback_data="admin:add_dept")],
             [InlineKeyboardButton("➕ إضافة مرحلة دراسية", callback_data="admin:add_stage")],
             [InlineKeyboardButton("➕ إضافة كورس", callback_data="admin:add_course")],
             [InlineKeyboardButton("➕ إضافة مادة", callback_data="admin:add_subject")],
@@ -161,6 +199,7 @@ def admin_add_menu_keyboard() -> InlineKeyboardMarkup:
 def admin_del_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton("🗑 حذف قسم", callback_data="admin:del_dept")],
             [InlineKeyboardButton("🗑 حذف مرحلة دراسية", callback_data="admin:del_stage")],
             [InlineKeyboardButton("🗑 حذف كورس", callback_data="admin:del_course")],
             [InlineKeyboardButton("🗑 حذف مادة", callback_data="admin:del_subject")],

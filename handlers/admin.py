@@ -1,7 +1,9 @@
 """Admin control panel handlers protected by ADMIN_ID."""
 
 import asyncio
+import html
 import logging
+import math
 import sqlite3
 from telegram import Update
 from telegram.error import TelegramError
@@ -22,19 +24,21 @@ from handlers.keyboards import (
     admin_del_menu_keyboard,
     admin_panel_keyboard,
     admin_select_items_keyboard,
+    admin_users_keyboard,
 )
 
 logger = logging.getLogger(__name__)
 
 # Conversation states
 (
+    WAIT_DEPT_NAME,
     WAIT_STAGE_NAME,
     WAIT_COURSE_NAME,
     WAIT_SUBJECT_NAME,
     WAIT_PDF_FILE,
     WAIT_PDF_TITLE,
     WAIT_BROADCAST_MSG,
-) = range(6)
+) = range(7)
 
 
 def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -111,6 +115,7 @@ async def admin_callback_router(
         await query.edit_message_text(
             "📊 **إحصائيات البوت:**\n\n"
             f"👥 عدد المستخدمين: `{stats['users_count']}`\n"
+            f"🏥 الأقسام: `{stats['departments_count']}`\n"
             f"🎓 المراحل الدراسية: `{stats['stages_count']}`\n"
             f"📖 الكورسات: `{stats['courses_count']}`\n"
             f"📘 المواد: `{stats['subjects_count']}`\n"
@@ -118,6 +123,51 @@ async def admin_callback_router(
             f"⬇️ إجمالي التحميلات: `{stats['total_downloads']}`",
             parse_mode="Markdown",
             reply_markup=admin_panel_keyboard(),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("admin:users:"):
+        page_size = 20
+        try:
+            page = max(0, int(data.split(":", 2)[2]))
+        except ValueError:
+            page = 0
+
+        users, total = db.get_users_paginated(limit=page_size, offset=page * page_size)
+        if total == 0:
+            await query.edit_message_text(
+                "👥 لا يوجد مستخدمون مسجلون حتى الآن.",
+                reply_markup=admin_panel_keyboard(),
+            )
+            return ConversationHandler.END
+
+        total_pages = max(1, math.ceil(total / page_size))
+        if page >= total_pages:
+            page = total_pages - 1
+            users, total = db.get_users_paginated(limit=page_size, offset=page * page_size)
+
+        lines = [
+            f"👥 <b>قائمة المستخدمين ({total})</b> — صفحة {page + 1}/{total_pages}\n"
+        ]
+        start_idx = page * page_size + 1
+        for i, u in enumerate(users, start=start_idx):
+            name = html.escape(str(u.get("full_name") or "بدون اسم"))
+            username = u.get("username")
+            user_id = u["user_id"]
+            joined = str(u.get("joined_at") or "").split(" ")[0]
+            if username:
+                uname_str = f"@{html.escape(str(username))}"
+            else:
+                uname_str = "بدون يوزر"
+            lines.append(
+                f"{i}. <b>{name}</b> ({uname_str})\n"
+                f"   ID: <code>{user_id}</code> | {joined}"
+            )
+
+        await query.edit_message_text(
+            "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=admin_users_keyboard(page, total_pages),
         )
         return ConversationHandler.END
 
@@ -131,14 +181,40 @@ async def admin_callback_router(
 
     if data == "admin:del_menu":
         await query.edit_message_text(
-            "🗑 **حذف أقسام وملازم:**\n⚠️ تنبيه: حذف مرحلة أو كورس أو مادة سيحذف ما بداخلها.",
+            "🗑 **حذف أقسام وملازم:**\n⚠️ تنبيه: حذف قسم أو مرحلة أو كورس أو مادة سيحذف ما بداخلها.",
             parse_mode="Markdown",
             reply_markup=admin_del_menu_keyboard(),
         )
         return ConversationHandler.END
 
     # ── Add Flows ──────────────────────────────────────────────────────────
+    if data == "admin:add_dept":
+        await query.edit_message_text(
+            "🏥 أرسل الآن اسم **القسم** الجديد (مثال: قسم الأشعة أو قسم التخدير):",
+            parse_mode="Markdown",
+            reply_markup=admin_cancel_keyboard(),
+        )
+        return WAIT_DEPT_NAME
+
     if data == "admin:add_stage":
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "⚠️ يجب إضافة قسم أولاً (مثل: قسم الأشعة).",
+                reply_markup=admin_add_menu_keyboard(),
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🏥 اختر القسم الذي تريد إضافة مرحلة دراسية إليه:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_st_dept", back_callback="admin:add_menu", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_st_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        context.user_data["target_dept_id"] = department_id
         await query.edit_message_text(
             "🎓 أرسل الآن اسم **المرحلة الدراسية** الجديدة (مثال: المرحلة الأولى):",
             parse_mode="Markdown",
@@ -147,17 +223,34 @@ async def admin_callback_router(
         return WAIT_STAGE_NAME
 
     if data == "admin:add_course":
-        stages = db.get_stages()
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "⚠️ يجب إضافة قسم أولاً.",
+                reply_markup=admin_add_menu_keyboard(),
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🏥 اختر القسم:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_c_dept", back_callback="admin:add_menu", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_c_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        stages = db.get_stages(department_id)
         if not stages:
             await query.edit_message_text(
-                "⚠️ يجب إضافة مرحلة دراسية أولاً.",
+                "⚠️ لا توجد مراحل في هذا القسم. أضف مرحلة أولاً.",
                 reply_markup=admin_add_menu_keyboard(),
             )
             return ConversationHandler.END
         await query.edit_message_text(
             "🎓 اختر المرحلة التي تريد إضافة كورس إليها:",
             reply_markup=admin_select_items_keyboard(
-                stages, prefix="adm_c_stage", back_callback="admin:add_menu", icon="🎓"
+                stages, prefix="adm_c_stage", back_callback="admin:add_course", icon="🎓"
             ),
         )
         return ConversationHandler.END
@@ -173,17 +266,34 @@ async def admin_callback_router(
         return WAIT_COURSE_NAME
 
     if data == "admin:add_subject":
-        stages = db.get_stages()
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "⚠️ يجب إضافة قسم أولاً.",
+                reply_markup=admin_add_menu_keyboard(),
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🏥 اختر القسم:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_s_dept", back_callback="admin:add_menu", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_s_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        stages = db.get_stages(department_id)
         if not stages:
             await query.edit_message_text(
-                "⚠️ يجب إضافة مرحلة دراسية أولاً.",
+                "⚠️ لا توجد مراحل في هذا القسم. أضف مرحلة أولاً.",
                 reply_markup=admin_add_menu_keyboard(),
             )
             return ConversationHandler.END
         await query.edit_message_text(
             "🎓 اختر المرحلة:",
             reply_markup=admin_select_items_keyboard(
-                stages, prefix="adm_s_stage", back_callback="admin:add_menu", icon="🎓"
+                stages, prefix="adm_s_stage", back_callback="admin:add_subject", icon="🎓"
             ),
         )
         return ConversationHandler.END
@@ -217,18 +327,35 @@ async def admin_callback_router(
 
     # ── Upload PDF Flow ────────────────────────────────────────────────────
     if data == "admin:upload":
-        stages = db.get_stages()
-        if not stages:
+        departments = db.get_departments()
+        if not departments:
             await query.edit_message_text(
-                "⚠️ لا توجد مراحل دراسية بعد. أضف مرحلة وكورس ومادة أولاً.",
+                "⚠️ لا توجد أقسام بعد. أضف قسماً ومرحلة وكورساً ومادة أولاً.",
                 reply_markup=admin_panel_keyboard(),
             )
             return ConversationHandler.END
         await query.edit_message_text(
-            "📤 **رفع ملزمة جديدة**\nاختر المرحلة الدراسية:",
+            "📤 **رفع ملزمة جديدة**\nاختر القسم الدراسي:",
             parse_mode="Markdown",
             reply_markup=admin_select_items_keyboard(
-                stages, prefix="adm_u_stage", back_callback="admin:panel", icon="🎓"
+                departments, prefix="adm_u_dept", back_callback="admin:panel", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_u_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        stages = db.get_stages(department_id)
+        if not stages:
+            await query.edit_message_text(
+                "⚠️ لا توجد مراحل في هذا القسم.",
+                reply_markup=admin_panel_keyboard(),
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🎓 اختر المرحلة الدراسية:",
+            reply_markup=admin_select_items_keyboard(
+                stages, prefix="adm_u_stage", back_callback="admin:upload", icon="🎓"
             ),
         )
         return ConversationHandler.END
@@ -279,17 +406,56 @@ async def admin_callback_router(
         return WAIT_PDF_FILE
 
     # ── Delete Flows ───────────────────────────────────────────────────────
+    if data == "admin:del_dept":
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "📭 لا توجد أقسام لحذفها.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🗑 اختر القسم لحذفه:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_del_dept", back_callback="admin:del_menu", icon="🗑"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_del_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        db.delete_department(department_id)
+        await query.edit_message_text(
+            "✅ تم حذف القسم بنجاح.", reply_markup=admin_del_menu_keyboard()
+        )
+        return ConversationHandler.END
+
     if data == "admin:del_stage":
-        stages = db.get_stages()
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "📭 لا توجد أقسام.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🏥 اختر القسم لعرض مراحله:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_dst_dept", back_callback="admin:del_menu", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_dst_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        stages = db.get_stages(department_id)
         if not stages:
             await query.edit_message_text(
-                "📭 لا توجد مراحل لحذفها.", reply_markup=admin_del_menu_keyboard()
+                "📭 لا توجد مراحل في هذا القسم.", reply_markup=admin_del_menu_keyboard()
             )
             return ConversationHandler.END
         await query.edit_message_text(
             "🗑 اختر المرحلة لحذفها:",
             reply_markup=admin_select_items_keyboard(
-                stages, prefix="adm_del_stage", back_callback="admin:del_menu", icon="🗑"
+                stages, prefix="adm_del_stage", back_callback="admin:del_stage", icon="🗑"
             ),
         )
         return ConversationHandler.END
@@ -303,11 +469,32 @@ async def admin_callback_router(
         return ConversationHandler.END
 
     if data == "admin:del_course":
-        stages = db.get_stages()
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "📭 لا توجد أقسام.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🏥 اختر القسم:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_dc_dept", back_callback="admin:del_menu", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_dc_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        stages = db.get_stages(department_id)
+        if not stages:
+            await query.edit_message_text(
+                "📭 لا توجد مراحل في هذا القسم.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
         await query.edit_message_text(
             "🎓 اختر المرحلة لعرض كورساتها:",
             reply_markup=admin_select_items_keyboard(
-                stages, prefix="adm_dc_stage", back_callback="admin:del_menu", icon="🎓"
+                stages, prefix="adm_dc_stage", back_callback="admin:del_course", icon="🎓"
             ),
         )
         return ConversationHandler.END
@@ -337,11 +524,32 @@ async def admin_callback_router(
         return ConversationHandler.END
 
     if data == "admin:del_subject":
-        stages = db.get_stages()
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "📭 لا توجد أقسام.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🏥 اختر القسم:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_ds_dept", back_callback="admin:del_menu", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_ds_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        stages = db.get_stages(department_id)
+        if not stages:
+            await query.edit_message_text(
+                "📭 لا توجد مراحل في هذا القسم.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
         await query.edit_message_text(
             "🎓 اختر المرحلة:",
             reply_markup=admin_select_items_keyboard(
-                stages, prefix="adm_ds_stage", back_callback="admin:del_menu", icon="🎓"
+                stages, prefix="adm_ds_stage", back_callback="admin:del_subject", icon="🎓"
             ),
         )
         return ConversationHandler.END
@@ -349,6 +557,11 @@ async def admin_callback_router(
     if data.startswith("adm_ds_stage:"):
         stage_id = int(data.split(":", 1)[1])
         courses = db.get_courses(stage_id)
+        if not courses:
+            await query.edit_message_text(
+                "📭 لا توجد كورسات في هذه المرحلة.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
         await query.edit_message_text(
             "📖 اختر الكورس:",
             reply_markup=admin_select_items_keyboard(
@@ -382,11 +595,32 @@ async def admin_callback_router(
         return ConversationHandler.END
 
     if data == "admin:del_material":
-        stages = db.get_stages()
+        departments = db.get_departments()
+        if not departments:
+            await query.edit_message_text(
+                "📭 لا توجد أقسام.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🏥 اختر القسم:",
+            reply_markup=admin_select_items_keyboard(
+                departments, prefix="adm_dm_dept", back_callback="admin:del_menu", icon="🏥"
+            ),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("adm_dm_dept:"):
+        department_id = int(data.split(":", 1)[1])
+        stages = db.get_stages(department_id)
+        if not stages:
+            await query.edit_message_text(
+                "📭 لا توجد مراحل في هذا القسم.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
         await query.edit_message_text(
             "🎓 اختر المرحلة:",
             reply_markup=admin_select_items_keyboard(
-                stages, prefix="adm_dm_stage", back_callback="admin:del_menu", icon="🎓"
+                stages, prefix="adm_dm_stage", back_callback="admin:del_material", icon="🎓"
             ),
         )
         return ConversationHandler.END
@@ -394,6 +628,11 @@ async def admin_callback_router(
     if data.startswith("adm_dm_stage:"):
         stage_id = int(data.split(":", 1)[1])
         courses = db.get_courses(stage_id)
+        if not courses:
+            await query.edit_message_text(
+                "📭 لا توجد كورسات في هذه المرحلة.", reply_markup=admin_del_menu_keyboard()
+            )
+            return ConversationHandler.END
         await query.edit_message_text(
             "📖 اختر الكورس:",
             reply_markup=admin_select_items_keyboard(
@@ -453,24 +692,49 @@ async def admin_callback_router(
 # ── Conversation Input Handlers ────────────────────────────────────────────
 
 
+async def receive_dept_name(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    if not update.message or not update.message.text:
+        return WAIT_DEPT_NAME
+    db: Database = context.bot_data["db"]
+    name = update.message.text.strip()
+    try:
+        db.add_department(name)
+        await update.message.reply_text(
+            f"✅ تم إضافة القسم «{name}» بنجاح.",
+            reply_markup=admin_add_menu_keyboard(),
+        )
+    except sqlite3.IntegrityError:
+        await update.message.reply_text(
+            f"⚠️ القسم «{name}» موجود مسبقاً.",
+            reply_markup=admin_add_menu_keyboard(),
+        )
+    return ConversationHandler.END
+
+
 async def receive_stage_name(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     if not update.message or not update.message.text:
         return WAIT_STAGE_NAME
     db: Database = context.bot_data["db"]
+    department_id = context.user_data.get("target_dept_id")
+    if not department_id:
+        return await admin_cancel(update, context)
     name = update.message.text.strip()
     try:
-        db.add_stage(name)
+        db.add_stage(department_id, name)
         await update.message.reply_text(
             f"✅ تم إضافة المرحلة «{name}» بنجاح.",
             reply_markup=admin_add_menu_keyboard(),
         )
     except sqlite3.IntegrityError:
         await update.message.reply_text(
-            f"⚠️ المرحلة «{name}» موجودة مسبقاً.",
+            f"⚠️ المرحلة «{name}» موجودة مسبقاً في هذا القسم.",
             reply_markup=admin_add_menu_keyboard(),
         )
+    context.user_data.clear()
     return ConversationHandler.END
 
 
@@ -647,6 +911,9 @@ def build_admin_conversation_handler() -> ConversationHandler:
             CallbackQueryHandler(admin_callback_router, pattern=r"^(admin:|adm_)"),
         ],
         states={
+            WAIT_DEPT_NAME: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_dept_name)
+            ],
             WAIT_STAGE_NAME: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_stage_name)
             ],

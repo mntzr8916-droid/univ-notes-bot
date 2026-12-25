@@ -7,6 +7,7 @@ from config import Config
 from database import Database
 from handlers.keyboards import (
     courses_keyboard,
+    departments_keyboard,
     main_menu_keyboard,
     materials_keyboard,
     stages_keyboard,
@@ -95,17 +96,38 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    if data == "nav:stages":
-        stages = db.get_stages()
-        if not stages:
+    if data in ("nav:departments", "nav:stages"):
+        departments = db.get_departments()
+        if not departments:
             await query.edit_message_text(
-                "📭 لا توجد مراحل دراسية مضافة حالياً.",
+                "📭 لا توجد أقسام دراسية مضافة حالياً.",
                 reply_markup=main_menu_keyboard(is_admin=is_admin),
             )
             return
         await query.edit_message_text(
-            "🎓 اختر المرحلة الدراسية:",
-            reply_markup=stages_keyboard(stages),
+            "🏥 اختر القسم الدراسي:",
+            reply_markup=departments_keyboard(departments),
+        )
+        return
+
+    if data.startswith("dept:"):
+        department_id = int(data.split(":", 1)[1])
+        dept = db.get_department(department_id)
+        if not dept:
+            await query.edit_message_text(
+                "⚠️ هذا القسم غير موجود أو تم حذفه.",
+                reply_markup=main_menu_keyboard(is_admin=is_admin),
+            )
+            return
+        stages = db.get_stages(department_id)
+        text = (
+            f"🏥 القسم: **{dept['name']}**\n\n"
+            + ("اختر المرحلة الدراسية:" if stages else "📭 لا توجد مراحل مضافة لهذا القسم بعد.")
+        )
+        await query.edit_message_text(
+            text,
+            parse_mode="Markdown",
+            reply_markup=stages_keyboard(stages, department_id=department_id),
         )
         return
 
@@ -120,13 +142,13 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         courses = db.get_courses(stage_id)
         text = (
-            f"🎓 المرحلة: **{stage['name']}**\n\n"
+            f"🏥 {stage['department_name']} ⬅️ 🎓 **{stage['name']}**\n\n"
             + ("اختر الكورس:" if courses else "📭 لا توجد كورسات مضافة لهذه المرحلة بعد.")
         )
         await query.edit_message_text(
             text,
             parse_mode="Markdown",
-            reply_markup=courses_keyboard(courses),
+            reply_markup=courses_keyboard(courses, department_id=stage["department_id"]),
         )
         return
 
@@ -141,7 +163,7 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         subjects = db.get_subjects(course_id)
         text = (
-            f"🎓 {course['stage_name']} ⬅️ 📖 **{course['name']}**\n\n"
+            f"🏥 {course['department_name']} ⬅️ 🎓 {course['stage_name']} ⬅️ 📖 **{course['name']}**\n\n"
             + ("اختر المادة:" if subjects else "📭 لا توجد مواد مضافة لهذا الكورس بعد.")
         )
         await query.edit_message_text(
@@ -162,7 +184,7 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         materials = db.get_materials(subject_id)
         text = (
-            f"🎓 {subject['stage_name']} ⬅️ 📖 {subject['course_name']} ⬅️ 📘 **{subject['name']}**\n\n"
+            f"🏥 {subject['department_name']} ⬅️ 🎓 {subject['stage_name']} ⬅️ 📖 {subject['course_name']} ⬅️ 📘 **{subject['name']}**\n\n"
             + (
                 "اختر الملزمة لتحميلها (PDF):"
                 if materials
@@ -187,7 +209,7 @@ async def nav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         caption = (
             f"📄 **{material['title']}**\n"
             f"📘 المادة: {material['subject_name']}\n"
-            f"📖 {material['course_name']} — 🎓 {material['stage_name']}"
+            f"📖 {material['course_name']} — 🎓 {material['stage_name']} — 🏥 {material['department_name']}"
         )
         if query.message:
             await query.message.reply_document(
