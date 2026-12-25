@@ -27,7 +27,8 @@ class Database:
             conn.close()
 
     def init_db(self) -> None:
-        """Create tables if they do not exist."""
+        """Create tables if they do not exist and migrate legacy schemas safely."""
+        self._migrate_stages_department_id()
         with self._connect() as conn:
             conn.executescript(
                 """
@@ -38,10 +39,18 @@ class Database:
                     joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
-                CREATE TABLE IF NOT EXISTS stages (
+                CREATE TABLE IF NOT EXISTS departments (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
                     sort_order INTEGER DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS stages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    sort_order INTEGER DEFAULT 0,
+                    UNIQUE(department_id, name)
                 );
 
                 CREATE TABLE IF NOT EXISTS courses (
@@ -72,6 +81,79 @@ class Database:
                 """
             )
 
+    def _migrate_stages_department_id(self) -> None:
+        """Migrate legacy stages table (without department_id) while keeping all data."""
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            # Must be set before any transaction begins so DROP TABLE never cascades.
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            has_stages = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stages'"
+            ).fetchone()
+            if not has_stages:
+                return
+
+            cols = [
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(stages)").fetchall()
+            ]
+            if "department_id" in cols:
+                return
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS departments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    sort_order INTEGER DEFAULT 0
+                );
+                """
+            )
+            existing_count = conn.execute("SELECT COUNT(*) FROM stages").fetchone()[0]
+            default_dept_id: int | None = None
+            if existing_count > 0:
+                row = conn.execute(
+                    "SELECT id FROM departments WHERE name = ?", ("القسم العام",)
+                ).fetchone()
+                if row:
+                    default_dept_id = int(row["id"])
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO departments (name, sort_order) VALUES (?, 0)",
+                        ("القسم العام",),
+                    )
+                    default_dept_id = int(cur.lastrowid)
+
+            conn.execute("DROP TABLE IF EXISTS stages_new;")
+            conn.execute(
+                """
+                CREATE TABLE stages_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    sort_order INTEGER DEFAULT 0,
+                    UNIQUE(department_id, name)
+                );
+                """
+            )
+            if existing_count > 0 and default_dept_id is not None:
+                conn.execute(
+                    """
+                    INSERT INTO stages_new (id, department_id, name, sort_order)
+                    SELECT id, ?, name, sort_order FROM stages
+                    """,
+                    (default_dept_id,),
+                )
+            conn.execute("DROP TABLE stages;")
+            conn.execute("ALTER TABLE stages_new RENAME TO stages;")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     # ── Users & Stats ──────────────────────────────────────────────────────
 
     def upsert_user(
@@ -94,9 +176,26 @@ class Database:
             rows = conn.execute("SELECT user_id FROM users").fetchall()
             return [int(row["user_id"]) for row in rows]
 
+    def get_users_paginated(
+        self, limit: int = 20, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int]:
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT user_id, username, full_name, joined_at
+                FROM users
+                ORDER BY joined_at DESC, user_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+            return ([dict(row) for row in rows], int(total))
+
     def get_stats(self) -> dict[str, int]:
         with self._connect() as conn:
             users_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            departments_count = conn.execute("SELECT COUNT(*) FROM departments").fetchone()[0]
             stages_count = conn.execute("SELECT COUNT(*) FROM stages").fetchone()[0]
             courses_count = conn.execute("SELECT COUNT(*) FROM courses").fetchone()[0]
             subjects_count = conn.execute("SELECT COUNT(*) FROM subjects").fetchone()[0]
@@ -106,6 +205,7 @@ class Database:
             ).fetchone()[0]
             return {
                 "users_count": int(users_count),
+                "departments_count": int(departments_count),
                 "stages_count": int(stages_count),
                 "courses_count": int(courses_count),
                 "subjects_count": int(subjects_count),
@@ -113,27 +213,83 @@ class Database:
                 "total_downloads": int(total_downloads),
             }
 
-    # ── Stages (المراحل الدراسية) ───────────────────────────────────────────
+    # ── Departments (الأقسام) ──────────────────────────────────────────────
 
-    def get_stages(self) -> list[dict[str, Any]]:
+    def get_departments(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, sort_order FROM stages ORDER BY sort_order, id"
+                "SELECT id, name, sort_order FROM departments ORDER BY sort_order, id"
             ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_department(self, department_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, name, sort_order FROM departments WHERE id = ?",
+                (department_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def add_department(self, name: str, sort_order: int = 0) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO departments (name, sort_order) VALUES (?, ?)",
+                (name.strip(), sort_order),
+            )
+            return int(cur.lastrowid)
+
+    def delete_department(self, department_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM departments WHERE id = ?", (department_id,)
+            )
+            return cur.rowcount > 0
+
+    # ── Stages (المراحل الدراسية) ───────────────────────────────────────────
+
+    def get_stages(self, department_id: int | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if department_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, department_id, name, sort_order
+                    FROM stages
+                    WHERE department_id = ?
+                    ORDER BY sort_order, id
+                    """,
+                    (department_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT st.id, st.department_id, st.name, st.sort_order,
+                           d.name AS department_name
+                    FROM stages st
+                    JOIN departments d ON d.id = st.department_id
+                    ORDER BY d.sort_order, d.id, st.sort_order, st.id
+                    """
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def get_stage(self, stage_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, name, sort_order FROM stages WHERE id = ?", (stage_id,)
+                """
+                SELECT st.id, st.department_id, st.name, st.sort_order,
+                       d.name AS department_name
+                FROM stages st
+                JOIN departments d ON d.id = st.department_id
+                WHERE st.id = ?
+                """,
+                (stage_id,),
             ).fetchone()
             return dict(row) if row else None
 
-    def add_stage(self, name: str, sort_order: int = 0) -> int:
+    def add_stage(self, department_id: int, name: str, sort_order: int = 0) -> int:
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO stages (name, sort_order) VALUES (?, ?)",
-                (name.strip(), sort_order),
+                "INSERT INTO stages (department_id, name, sort_order) VALUES (?, ?, ?)",
+                (department_id, name.strip(), sort_order),
             )
             return int(cur.lastrowid)
 
@@ -161,9 +317,12 @@ class Database:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT c.id, c.stage_id, c.name, c.sort_order, s.name AS stage_name
+                SELECT c.id, c.stage_id, c.name, c.sort_order,
+                       s.name AS stage_name, s.department_id,
+                       d.name AS department_name
                 FROM courses c
                 JOIN stages s ON s.id = c.stage_id
+                JOIN departments d ON d.id = s.department_id
                 WHERE c.id = ?
                 """,
                 (course_id,),
@@ -204,10 +363,12 @@ class Database:
                 """
                 SELECT sub.id, sub.course_id, sub.name,
                        c.name AS course_name, c.stage_id,
-                       st.name AS stage_name
+                       st.name AS stage_name, st.department_id,
+                       d.name AS department_name
                 FROM subjects sub
                 JOIN courses c ON c.id = sub.course_id
                 JOIN stages st ON st.id = c.stage_id
+                JOIN departments d ON d.id = st.department_id
                 WHERE sub.id = ?
                 """,
                 (subject_id,),
@@ -248,11 +409,13 @@ class Database:
                 """
                 SELECT m.*, sub.name AS subject_name, sub.course_id,
                        c.name AS course_name, c.stage_id,
-                       st.name AS stage_name
+                       st.name AS stage_name, st.department_id,
+                       d.name AS department_name
                 FROM materials m
                 JOIN subjects sub ON sub.id = m.subject_id
                 JOIN courses c ON c.id = sub.course_id
                 JOIN stages st ON st.id = c.stage_id
+                JOIN departments d ON d.id = st.department_id
                 WHERE m.id = ?
                 """,
                 (material_id,),
@@ -301,11 +464,13 @@ class Database:
                 """
                 SELECT m.id, m.title, m.file_id, m.downloads,
                        sub.id AS subject_id, sub.name AS subject_name,
-                       c.name AS course_name, st.name AS stage_name
+                       c.name AS course_name, st.name AS stage_name,
+                       d.name AS department_name
                 FROM materials m
                 JOIN subjects sub ON sub.id = m.subject_id
                 JOIN courses c ON c.id = sub.course_id
                 JOIN stages st ON st.id = c.stage_id
+                JOIN departments d ON d.id = st.department_id
                 WHERE m.title LIKE ? OR sub.name LIKE ?
                 ORDER BY m.downloads DESC, m.id DESC
                 LIMIT ?
@@ -316,10 +481,12 @@ class Database:
             subject_rows = conn.execute(
                 """
                 SELECT sub.id, sub.name,
-                       c.name AS course_name, st.name AS stage_name
+                       c.name AS course_name, st.name AS stage_name,
+                       d.name AS department_name
                 FROM subjects sub
                 JOIN courses c ON c.id = sub.course_id
                 JOIN stages st ON st.id = c.stage_id
+                JOIN departments d ON d.id = st.department_id
                 WHERE sub.name LIKE ?
                 ORDER BY sub.id
                 LIMIT ?

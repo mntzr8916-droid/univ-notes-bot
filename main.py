@@ -96,7 +96,7 @@ def build_application() -> Application:
     app.add_handler(
         CallbackQueryHandler(
             nav_callback,
-            pattern=r"^(nav:|stage:|course:|subject:|material:)",
+            pattern=r"^(nav:|dept:|stage:|course:|subject:|material:)",
         )
     )
 
